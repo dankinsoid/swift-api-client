@@ -598,9 +598,20 @@ private struct SmartRetryMiddleware: HTTPClientMiddleware {
 
 		let backoffPolicy = configs.retryBackoffPolicy
 		if let hash = backoffPolicy.scopeHash(request) {
+			let waitStart = Date()
 			if let interval = await waitForSynchronizedAccess(id: RetryBackoffScope(hash: hash), of: UInt64.self) {
-				try await Task.sleep(nanoseconds: configs.retryJitterConfigs.delay(for: interval))
+				let jitter = configs.retryJitterConfigs.delay(for: interval)
+				configs.logger.debug(
+					"Waited for the '\(hash.base)' backoff window before sending \(request.logDescription)",
+					metadata: [
+						"backoff_scope": "\(hash.base)",
+						"waited_seconds": "\(Date().timeIntervalSince(waitStart) + Double(jitter) / 1_000_000_000)",
+					]
+				)
+				try await Task.sleep(nanoseconds: jitter)
 			}
+			// The wait swallows cancellation so it never cancels the shared backoff; honor it here instead.
+			try Task.checkCancellation()
 		}
 
 		// Per-rule attempt counters: each rule's `limit` is enforced independently.
@@ -626,21 +637,41 @@ private struct SmartRetryMiddleware: HTTPClientMiddleware {
 			return nil
 		}
 
-		func sleepBeforeRetry(rule index: Int) async throws {
+		func sleepBeforeRetry(rule index: Int, error: Error?) async throws {
 			let attempt = counts[index]
 			counts[index] += 1
 			let intervalFn = rules[index].interval ?? configs.retryInterval
 			let seconds = max(retryAfterHeader, intervalFn(attempt, response))
 			let nanoseconds = UInt64(max(0, seconds) * 1_000_000_000)
-			guard nanoseconds > 0 else { return }
+			let reason = response.map { "\($0.status)" } ?? error.map { "\($0)" } ?? "unknown"
+			var metadata: Logger.Metadata = [
+				"retry_attempt": "\(attempt + 1)",
+				"retry_delay_seconds": "\(Double(nanoseconds) / 1_000_000_000)",
+				"retry_reason": "\(reason)",
+			]
+			if retryAfterHeader > 0 {
+				metadata["retry_after_seconds"] = "\(retryAfterHeader)"
+			}
+			guard nanoseconds > 0 else {
+				configs.logger.debug("Retrying \(request.logDescription) after \(reason)", metadata: metadata)
+				return
+			}
 			if let response, let hash = backoffPolicy.scopeHash(request), backoffPolicy.isGlobalBackoff(request, response) {
-				Logger(label: "SwiftAPIClient")
-					.trace("Backing off requests to '\(hash.base)' for \(Double(nanoseconds) / 1_000_000_000) seconds due to \(response.status) status code.")
+				metadata["backoff_scope"] = "\(hash.base)"
+				// Requests to the same scope join this window, so a long Retry-After stalls all of them.
+				configs.logger.info(
+					"Backing off requests to '\(hash.base)' for \(Double(nanoseconds) / 1_000_000_000)s after \(response.status) on \(request.logDescription)",
+					metadata: metadata
+				)
 				_ = try await withThrowingSynchronizedAccess(id: RetryBackoffScope(hash: hash)) {
 					try await Task.sleep(nanoseconds: nanoseconds)
 					return nanoseconds
 				}
 			} else {
+				configs.logger.debug(
+					"Retrying \(request.logDescription) in \(Double(nanoseconds) / 1_000_000_000)s after \(reason)",
+					metadata: metadata
+				)
 				try await Task.sleep(nanoseconds: nanoseconds)
 			}
 		}
@@ -671,14 +702,22 @@ private struct SmartRetryMiddleware: HTTPClientMiddleware {
 				guard let index = ruleForRetry(nil) else {
 					return value
 				}
-				try await sleepBeforeRetry(rule: index)
+				try await sleepBeforeRetry(rule: index, error: nil)
 			case let .failure(error):
 				guard let index = ruleForRetry(error) else {
 					throw error
 				}
-				try await sleepBeforeRetry(rule: index)
+				try await sleepBeforeRetry(rule: index, error: error)
 			}
 		}
+	}
+}
+
+private extension HTTPRequestComponents {
+
+	// Query strings may carry credentials, so they stay out of retry logs.
+	var logDescription: String {
+		"\(method) \(urlComponents.host ?? "")\(urlComponents.path)"
 	}
 }
 

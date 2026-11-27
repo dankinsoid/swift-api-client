@@ -1,4 +1,5 @@
 import Foundation
+import Logging
 @testable import SwiftAPIClientCore
 import XCTest
 #if canImport(FoundationNetworking)
@@ -1056,6 +1057,149 @@ final class RetryModifierTests: XCTestCase {
 			XCTAssertGreaterThanOrEqual(elapsed, 0.1)
 			XCTAssertLessThan(elapsed, 0.15)
 		}
+	}
+	// MARK: - Logging
+
+	func testGlobalBackoffIsLoggedWithScopeAndDelay() async throws {
+		let logs = CapturedLogs()
+		let attempts = Attempts()
+		let client = APIClient(baseURL: URL(string: "https://backoff-log.example.com")!)
+			.logger(Logger(label: "test") { _ in CapturingLogHandler(logs: logs) })
+			.retry()
+			.retryLimit(1)
+			.configs(\.retryJitterConfigs, .off)
+
+		try await client.path("v1", "search").query("q", "secret").httpTest { _, _ -> (Data, HTTPResponse) in
+			if await attempts.next() == 1 {
+				var response = HTTPResponse(status: .tooManyRequests)
+				response.headerFields[.retryAfter] = "0.05"
+				return (Data(), response)
+			}
+			return (Data(), HTTPResponse(status: .ok))
+		}
+
+		let backoff = try XCTUnwrap(logs.messages.first { $0.message.hasPrefix("Backing off") })
+		XCTAssertEqual(backoff.level, .info)
+		XCTAssertEqual(backoff.metadata["backoff_scope"], "backoff-log.example.com")
+		XCTAssertEqual(backoff.metadata["retry_after_seconds"], "0.05")
+		XCTAssertEqual(backoff.metadata["retry_attempt"], "1")
+		XCTAssertTrue(backoff.message.contains("GET backoff-log.example.com/v1/search"))
+		XCTAssertFalse(backoff.message.contains("secret"))
+	}
+
+	func testWaitingForAnotherRequestsBackoffIsLogged() async throws {
+		let logs = CapturedLogs()
+		let attempts = Attempts()
+		let client = APIClient(baseURL: URL(string: "https://backoff-wait-log.example.com")!)
+			.logger(Logger(label: "test") { _ in CapturingLogHandler(logs: logs) })
+			.retry()
+			.retryLimit(1)
+			.retryInterval(0.3)
+			.configs(\.retryJitterConfigs, .off)
+
+		async let rateLimited = client.httpTest { _, _ -> (Data, HTTPResponse) in
+			await attempts.next() == 1 ? (Data(), HTTPResponse(status: .tooManyRequests)) : (Data(), HTTPResponse(status: .ok))
+		}
+		try await Task.sleep(nanoseconds: 50_000_000)
+		try await client.path("other").httpTest { _, _ -> (Data, HTTPResponse) in
+			(Data(), HTTPResponse(status: .ok))
+		}
+		_ = try await rateLimited
+
+		let wait = try XCTUnwrap(logs.messages.first { $0.message.hasPrefix("Waited") })
+		XCTAssertEqual(wait.level, .debug)
+		XCTAssertEqual(wait.metadata["backoff_scope"], "backoff-wait-log.example.com")
+		XCTAssertGreaterThan(Double(wait.metadata["waited_seconds"] ?? "") ?? 0, 0.1)
+	}
+
+	func testPlainRetryIsLoggedAtDebug() async throws {
+		let logs = CapturedLogs()
+		let attempts = Attempts()
+		let client = APIClient(baseURL: URL(string: "https://retry-log.example.com")!)
+			.logger(Logger(label: "test") { _ in CapturingLogHandler(logs: logs) })
+			.retry()
+			.retryLimit(1)
+			.retryInterval(0.01)
+
+		try await client.httpTest { _, _ -> (Data, HTTPResponse) in
+			if await attempts.next() == 1 {
+				throw URLError(.timedOut)
+			}
+			return (Data(), HTTPResponse(status: .ok))
+		}
+
+		let retry = try XCTUnwrap(logs.messages.first { $0.message.hasPrefix("Retrying") })
+		XCTAssertEqual(retry.level, .debug)
+		XCTAssertNil(retry.metadata["backoff_scope"])
+	}
+
+	func testCancelledWhileWaitingForBackoffDoesNotSendRequest() async throws {
+		let attempts = Attempts()
+		let sent = Attempts()
+		let client = APIClient(baseURL: URL(string: "https://backoff-cancel-wait.example.com")!)
+			.retry()
+			.retryLimit(1)
+			.retryInterval(1)
+			.configs(\.retryJitterConfigs, .off)
+
+		async let rateLimited = client.httpTest { _, _ -> (Data, HTTPResponse) in
+			await attempts.next() == 1 ? (Data(), HTTPResponse(status: .tooManyRequests)) : (Data(), HTTPResponse(status: .ok))
+		}
+		try await Task.sleep(nanoseconds: 50_000_000)
+		let waiter = Task {
+			try await client.path("other").httpTest { _, _ -> (Data, HTTPResponse) in
+				_ = await sent.next()
+				return (Data(), HTTPResponse(status: .ok))
+			}
+		}
+		try await Task.sleep(nanoseconds: 50_000_000)
+		waiter.cancel()
+		let result = await waiter.result
+		XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+		_ = try await rateLimited
+		let sentCount = await sent.next() - 1
+		XCTAssertEqual(sentCount, 0)
+	}
+}
+
+private final class CapturedLogs: @unchecked Sendable {
+
+	struct Message {
+		let level: Logger.Level
+		let message: String
+		let metadata: [String: String]
+	}
+
+	private let lock = NSLock()
+	private var storage: [Message] = []
+
+	var messages: [Message] {
+		lock.lock()
+		defer { lock.unlock() }
+		return storage
+	}
+
+	func append(_ message: Message) {
+		lock.lock()
+		storage.append(message)
+		lock.unlock()
+	}
+}
+
+private struct CapturingLogHandler: LogHandler {
+
+	let logs: CapturedLogs
+	var metadata: Logger.Metadata = [:]
+	var logLevel: Logger.Level = .trace
+
+	subscript(metadataKey key: String) -> Logger.Metadata.Value? {
+		get { metadata[key] }
+		set { metadata[key] = newValue }
+	}
+
+	func log(level: Logger.Level, message: Logger.Message, metadata: Logger.Metadata?, source: String, file: String, function: String, line: UInt) {
+		let merged = self.metadata.merging(metadata ?? [:]) { _, new in new }
+		logs.append(.init(level: level, message: message.description, metadata: merged.mapValues(\.description)))
 	}
 }
 
