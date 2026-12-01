@@ -1079,7 +1079,7 @@ final class RetryModifierTests: XCTestCase {
 		}
 
 		let backoff = try XCTUnwrap(logs.messages.first { $0.message.hasPrefix("Backing off") })
-		XCTAssertEqual(backoff.level, .info)
+		XCTAssertEqual(backoff.level, .debug)
 		XCTAssertEqual(backoff.metadata["backoff_scope"], "backoff-log.example.com")
 		XCTAssertEqual(backoff.metadata["retry_after_seconds"], "0.05")
 		XCTAssertEqual(backoff.metadata["retry_attempt"], "1")

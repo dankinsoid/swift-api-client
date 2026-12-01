@@ -659,7 +659,7 @@ private struct SmartRetryMiddleware: HTTPClientMiddleware {
 			if let response, let hash = backoffPolicy.scopeHash(request), backoffPolicy.isGlobalBackoff(request, response) {
 				metadata["backoff_scope"] = "\(hash.base)"
 				// Requests to the same scope join this window, so a long Retry-After stalls all of them.
-				configs.logger.info(
+				configs.logger.debug(
 					"Backing off requests to '\(hash.base)' for \(Double(nanoseconds) / 1_000_000_000)s after \(response.status) on \(request.logDescription)",
 					metadata: metadata
 				)
