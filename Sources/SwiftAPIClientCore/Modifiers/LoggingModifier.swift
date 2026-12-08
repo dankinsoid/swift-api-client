@@ -97,6 +97,14 @@ public extension APIClient.Configs {
 		errorLogLevel ?? logLevel
 	}
 
+	/// The caller abandoned the request, so the failure is not worth an error-level line.
+	internal static func isCancellation(_ error: Error) -> Bool {
+		if error is CancellationError || Task.isCancelled {
+			return true
+		}
+		return (error as? URLError)?.code == .cancelled
+	}
+
 	internal var _errorLoggingComponents: LoggingComponents {
 		errorLogginComponents ?? loggingComponents
 	}
@@ -133,7 +141,7 @@ public extension APIClient.Configs {
 				maskedHeaders: logMaskedHeaders,
 				codeLocation: codeLocation
 			)
-			logger.log(level: _errorLogLevel, "\(message)")
+			logger.log(level: Self.isCancellation(error) ? min(_errorLogLevel, .debug) : _errorLogLevel, "\(message)")
 		}
 		if reportMetrics {
 			updateHTTPMetrics(for: request, status: response?.status, duration: duration, successful: false)

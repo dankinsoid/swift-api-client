@@ -298,6 +298,33 @@ final class LoggingAndListenerTests: XCTestCase {
 		}
 	}
 
+	func testCancelledRequestIsLoggedAtDebug() async throws {
+		let mockLogHandler = MockLogHandler()
+		let logger = Logger(label: "test-http-cancel", factory: { _ in mockLogHandler })
+
+		let client = APIClient()
+			.baseURL(URL(string: "https://api.example.com")!)
+			.path("/cancelled")
+			.logger(logger)
+			.log(level: .debug)
+			.errorLog(level: .error)
+			.loggingComponents(.standart)
+			.errorLoggingComponents(.standart)
+			.httpClient(HTTPClient { _, _ in
+				throw CancellationError()
+			})
+
+		do {
+			let _: Data = try await client.call(.http, as: .data)
+			XCTFail("Expected cancellation to be thrown")
+		} catch {
+			XCTAssertTrue(error is CancellationError)
+			XCTAssertTrue(mockLogHandler.loggedMessages.filter { $0.level == .error }.isEmpty, "Cancellation must not log at error level")
+			let debugLogs = mockLogHandler.loggedMessages.filter { $0.level == .debug }
+			XCTAssertTrue(debugLogs.contains { $0.message.description.contains("CancellationError") }, "Expected the cancellation at debug level")
+		}
+	}
+
 	func testHTTPAPICallerWithResponseValidationLogging() async throws {
 		let mockLogHandler = MockLogHandler()
 		let logger = Logger(label: "test-validation", factory: { _ in mockLogHandler })
